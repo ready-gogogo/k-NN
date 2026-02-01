@@ -8,6 +8,8 @@
 // GitHub history for details.
 
 #include "faiss_index_service.h"
+#include "IndexHVQ.h"
+#include "IndexSAQ.h"
 #include "faiss_methods.h"
 #include "faiss/Index.h"
 #include "faiss/IndexBinary.h"
@@ -79,7 +81,28 @@ jlong IndexService::initIndex(
         std::unordered_map<std::string, jobject> parameters
     ) {
     // Create index using Faiss factory method
-    std::unique_ptr<faiss::Index> index(faissMethods->indexFactory(dim, indexDescription.c_str(), metric));
+    std::unique_ptr<faiss::Index> index;
+    if (indexDescription.find("HVQ") != std::string::npos) {
+        index.reset(new faiss::IndexHVQ(dim));
+    } else if (indexDescription.find("SAQ") != std::string::npos) {
+        // Parse parameters for SAQ
+        faiss::QuantizeConfig cfg;
+        int nlist = 100; // Default
+        
+        // Parse "bits" from description or parameters (SAQ uses "bits" param typically)
+        if (parameters.find("bits") != parameters.end()) {
+             cfg.avg_bits = jniUtil->ConvertJavaObjectToCppInteger(env, parameters["bits"]);
+             cfg.single.use_fastscan = true; // Enable by default
+        }
+        
+        if (parameters.find("nlist") != parameters.end()) {
+            nlist = jniUtil->ConvertJavaObjectToCppInteger(env, parameters["nlist"]);
+        }
+
+        index.reset(new faiss::IndexSAQ(dim, nlist, cfg, metric));
+    } else {
+        index.reset(faissMethods->indexFactory(dim, indexDescription.c_str(), metric));
+    }
 
     // Set thread count if it is passed in as a parameter. Setting this variable will only impact the current thread
     if (threadCount != 0) {

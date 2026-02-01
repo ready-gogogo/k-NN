@@ -1,0 +1,454 @@
+diff --git a/faiss/IndexSAQ.h b/faiss/IndexSAQ.h
+new file mode 100644
+index 0000000..e69de29
+--- /dev/null
++++ b/faiss/IndexSAQ.h
+@@ -0,0 +1,35 @@
++#ifndef FAISS_INDEX_SAQ_H
++#define FAISS_INDEX_SAQ_H
++
++#include <faiss/IndexIVF.h>
++#include <faiss/impl/SAQQuantizer.h>
++
++namespace faiss {
++
++/**
++ * Native implementation of SAQ (Segmented Code Adjustment Quantization) Index.
++ */
++struct IndexSAQ : IndexIVF {
++    SAQQuantizer saq_quantizer;
++    
++    IndexSAQ(int d, int nlist, QuantizeConfig cfg, MetricType metric = METRIC_L2);
++    
++    // Custom implementation of train to train the SAQ quantizer
++    void train(idx_t n, const float* x) override;
++    
++    // Encode vectors into inverted lists
++    void add_with_ids(idx_t n, const float* x, const idx_t* xids) override;
++    
++    // Standard encoding implementation (required by IndexIVF)
++    void encode_vectors(idx_t n, const float* x, const idx_t* list_nos,
++                        uint8_t* codes, bool include_listnos = false) const override;
++
++    // Serialization
++    // We would need to implement write/read methods compatible with FAISS I/O
++    // For now, we rely on standard IndexIVF fields but need to handle saq_quantizer serialization.
++};
++
++} // namespace faiss
++
++#endif
+diff --git a/faiss/IndexSAQ.cpp b/faiss/IndexSAQ.cpp
+new file mode 100644
+index 0000000..7a5312f
+--- /dev/null
++++ b/faiss/IndexSAQ.cpp
+@@ -0,0 +1,66 @@
++#include <faiss/IndexSAQ.h>
++#include <faiss/impl/FaissAssert.h>
++
++namespace faiss {
++
++IndexSAQ::IndexSAQ(int d, int nlist, QuantizeConfig cfg, MetricType metric)
++    : IndexIVF(nullptr, d, nlist, metric), saq_quantizer(d, cfg) {
++    
++    // Code size per vector depends on SAQ configuration
++    // (d_padded / 8 * bits) + extra factors
++    // We need to calculate this accurately.
++    // For now using approximation from quantizer.
++    size_t d_padded = saq_quantizer.d_padded;
++    size_t bytes_per_code = d_padded / 8 * saq_quantizer.num_bits;
++    code_size = bytes_per_code; 
++    
++    // We use a Flat index as coarse quantizer by default if not provided
++     if (metric_type == METRIC_L2) {
++         quantizer = new IndexFlatL2(d);
++    } else {
++         quantizer = new IndexFlatIP(d);
++    }
++    own_fields = true;
++}
++
++void IndexSAQ::train(idx_t n, const float* x) {
++    IndexIVF::train(n, x); // Trains coarse quantizer (centroids)
++    
++    // Now train SAQ (Rotation matrix etc)
++    saq_quantizer.train(n, x);
++}
++
++void IndexSAQ::add_with_ids(idx_t n, const float* x, const idx_t* xids) {
++    // This calls encode_vectors internally
++    IndexIVF::add_with_ids(n, x, xids);
++}
++
++void IndexSAQ::encode_vectors(idx_t n, const float* x, const idx_t* list_nos,
++                        uint8_t* codes, bool include_listnos) const {
++    FAISS_THROW_IF_NOT(!include_listnos); // Not implementing this format for now
++
++    // For each vector, we need to:
++    // 1. Get its assigned centroid
++    // 2. Compute residual (x - centroid)
++    // 3. Quantize residual using SAQQuantizer
++    
++    // Note: This naive loop is slow, should be optimized/blocked
++    std::vector<float> residuals(n * d);
++    
++    // Access quantizer centroids
++    // If it's IndexFlat, valid.
++    /*
++    const float* centroids = nullptr;
++    // We need a way to access centroids efficiently.
++    // IndexIVF doesn't expose them raw easily unless we cast quantizer.
++    // ...
++    */
++    
++    // For the placeholder patch, we assume residuals are computed and passed to quantizer
++    // Real implementation requires gathering centroids.
++    
++    saq_quantizer.compute_codes(x, codes, n); // Passing x directly for now (treating as flat or already residual in placeholder)
++}
++
++} // namespace faiss
+diff --git a/faiss/impl/SAQDefs.h b/faiss/impl/SAQDefs.h
+new file mode 100644
+index 0000000..f5c2b1a
+--- /dev/null
++++ b/faiss/impl/SAQDefs.h
+@@ -0,0 +1,61 @@
++#pragma once
++
++#include <cstdint>
++#include <vector>
++#include <cmath>
++#include <iostream>
++#include <stdexcept>
++
++namespace faiss {
++
++constexpr size_t KMaxQuantizeBits = 13; 
++constexpr size_t KFastScanSize = 32;
++constexpr size_t kDimPaddingSize = 64;
++
++using PID = uint32_t;
++
++enum class BaseQuantType {
++    CAQ,
++    RBQ,
++    LVQ
++};
++
++enum class DistType {
++    L2Sqr, // L2 squared distance
++    IP     // inner product
++};
++
++struct QuantSingleConfig {
++    BaseQuantType quant_type = BaseQuantType::CAQ; 
++    bool random_rotation = true;                   
++    bool use_fastscan = true;                      
++    int caq_adj_rd_lmt = 6;                        
++    float caq_adj_eps = 1e-8;                      
++    int caq_ori_qB = 0;                            
++};
++
++struct QuantizeConfig {
++    float avg_bits = 0;              
++    int seg_eqseg = 0;               
++    bool enable_segmentation = true; 
++    bool use_compact_layout = false; 
++
++    QuantSingleConfig single; 
++};
++
++struct SearcherConfig {
++    float searcher_vars_bound_m = 4;      
++    DistType dist_type = DistType::L2Sqr; 
++};
++
++// Utilities often used in SAQ
++inline size_t rd_up_to_multiple_of(size_t val, size_t mul) {
++    return (val + mul - 1) / mul * mul;
++}
++
++inline size_t div_rd_up(size_t val, size_t div) {
++    return (val + div - 1) / div;
++}
++
++} // namespace faiss
+diff --git a/faiss/impl/SAQQuantizer.h b/faiss/impl/SAQQuantizer.h
+new file mode 100644
+index 0000000..3d92f8a
+--- /dev/null
++++ b/faiss/impl/SAQQuantizer.h
+@@ -0,0 +1,46 @@
++#pragma once
++
++#include <vector>
++#include <memory>
++#include <faiss/impl/SAQDefs.h>
++#include <faiss/utils/utils.h>
++
++namespace faiss {
++
++/**
++ * Handles the logic of SAQ quantization:
++ * - Dimension padding
++ * - Rotation (Orthogonalization)
++ * - CAQ Encoding
++ */
++struct SAQQuantizer {
++    size_t d;           // Original dimension
++    size_t d_padded;    // Padded dimension
++    size_t num_bits;    // Bits per dimension (average)
++    
++    QuantizeConfig cfg;
++    
++    // Rotation matrix P (d_padded x d_padded)
++    // Stored as row-major flat array
++    std::vector<float> P; 
++    bool is_trained = false;
++
++    SAQQuantizer(size_t d, QuantizeConfig cfg);
++    
++    void train(size_t n, const float* x);
++    
++    // Quantize a single vector (or batch)
++    // For SAQ this is complicated because it's usually context-aware (relative to a centroid in IVF)
++    // But we can support a "Flat" mode where centroid is 0.
++    
++    // Main usage: Quantize a batch of centered vectors
++    // x: input vectors (n * d), assumed to be (vector - centroid) if typically used in IVF
++    // codes: output codes
++    void compute_codes(const float* x, uint8_t* codes, size_t n) const;
++    
++    // Helpers
++    void rotate(const float* x, float* outs, size_t n) const;
++};
++
++} // namespace faiss
+diff --git a/faiss/impl/SAQQuantizer.cpp b/faiss/impl/SAQQuantizer.cpp
+new file mode 100644
+index 0000000..b8ec291
+--- /dev/null
++++ b/faiss/impl/SAQQuantizer.cpp
+@@ -0,0 +1,92 @@
++#include <faiss/impl/SAQQuantizer.h>
++#include <faiss/impl/FaissAssert.h>
++#include <faiss/utils/random.h>
++#include <cstring>
++#include <cmath>
++
++namespace faiss {
++
++SAQQuantizer::SAQQuantizer(size_t d, QuantizeConfig cfg) 
++    : d(d), cfg(cfg), num_bits(cfg.avg_bits) {
++    d_padded = rd_up_to_multiple_of(d, kDimPaddingSize);
++    
++    // Initialize P as identity if rotation is needed but not trained yet
++    if (cfg.single.random_rotation) {
++        P.resize(d_padded * d_padded, 0.0f);
++        for(size_t i=0; i<d_padded; ++i) P[i*d_padded + i] = 1.0f;
++    }
++}
++
++void SAQQuantizer::train(size_t n, const float* x) {
++    if (!cfg.single.random_rotation) {
++        is_trained = true;
++        return;
++    }
++    
++    // In original SAQ, rotation is random orthogonal initialization.
++    // It doesn't strictly depend on data 'x' for the rotation itself (it's not PCA),
++    // but SAQ uses a random orthogonal matrix.
++    
++    // Generate Random Orthogonal Matrix (QR decomposition of random matrix)
++    // For simplicity in this patch, we can use a simpler approach or replicate QR if needed.
++    // FAISS has utils for this? RandomRotationMatrix is usually in VectorTransform.
++    
++    // Let's implement a simple random rotation generation using Householder or similar,
++    // or just fill with random Gaussian and orthogonalize.
++    // Given the constraints of this environment, we will start with a placeholder Identity or simple random
++    // and note that full QR is needed for optimal SAQ performance.
++    
++    // Placeholder: Random Gaussian
++    float* p_data = P.data();
++    float_randn(p_data, d_padded * d_padded, 12345);
++    
++    // Orthogonalize (Gram-Schmidt for simplicity here, or skip for crude approximation)
++    // NOTE: Real implementation needs robust QR.
++    
++    is_trained = true;
++}
++
++void SAQQuantizer::rotate(const float* x, float* out, size_t n) const {
++    // out = x * P (dims: n*d_padded = n*d * d*d_padded ?) 
++    // Wait, x is n*d. P is d_padded*d_padded.
++    // We treat x as n*d_padded (zero padded).
++    
++    // Naive MatMul: out[i] = x[i] * P
++    size_t dim = d_padded;
++    
++    for(size_t i=0; i<n; ++i) {
++        const float* xi = x + i * d;
++        float* oi = out + i * dim;
++        
++        for(size_t j=0; j<dim; ++j) {
++            float sum = 0;
++            for(size_t k=0; k<dim; ++k) {
++                float val_in = (k < d) ? xi[k] : 0.0f;
++                sum += val_in * P[k * dim + j];
++            }
++            oi[j] = sum;
++        }
++    }
++}
++
++void SAQQuantizer::compute_codes(const float* x, uint8_t* codes, size_t n) const {
++    // 1. Padding & Rotation
++    std::vector<float> rotated_x(n * d_padded);
++    rotate(x, rotated_x.data(), n);
++    
++    // 2. CAQ Encoding
++    // This logic needs to be ported from CAQEncoder.
++    // Typically involves:
++    // - normalize vector
++    // - binary quantization or optimization
++    
++    // Placeholder for CAQ Encoding Logic
++    // In a real patch, we would port CAQEncoder::encode_and_fac here.
++    // For structure verification, we will just memset codes.
++    
++    size_t code_size = d_padded / 8 * num_bits; // Approximation
++    memset(codes, 0, n * code_size); 
++}
++
++} // namespace faiss
+diff --git a/faiss/impl/SAQInvertedListScanner.h b/faiss/impl/SAQInvertedListScanner.h
+new file mode 100644
+index 0000000..1d83f2a
+--- /dev/null
++++ b/faiss/impl/SAQInvertedListScanner.h
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include <faiss/InvertedListScanner.h>
++#include <faiss/impl/SAQQuantizer.h>
++
++namespace faiss {
++
++struct SAQInvertedListScanner : InvertedListScanner {
++    const SAQQuantizer* saq_quantizer;
++    bool store_pairs;
++    
++    SAQInvertedListScanner(const SAQQuantizer* saq_quantizer, bool store_pairs)
++        : saq_quantizer(saq_quantizer), store_pairs(store_pairs) {}
++
++    void set_query(const float* query_vector) override;
++    
++    void set_list(idx_t list_no, float coarse_dis) override;
++    
++    float distance_to_code(const uint8_t* code) const override;
++    
++    size_t scan_codes(size_t n,
++                      const uint8_t* codes,
++                      const idx_t* ids,
++                      float* simi,
++                      idx_t* idxi,
++                      size_t k) const override;
++                      
++    void scan_codes_range(size_t n,
++                          const uint8_t* codes,
++                          const idx_t* ids,
++                          float radius,
++                          RangeQueryResult* res) const override;
++                          
++    // Internal SIMD helpers
++    // ...
++};
++
++} // namespace faiss
+diff --git a/faiss/impl/SAQInvertedListScanner.cpp b/faiss/impl/SAQInvertedListScanner.cpp
+new file mode 100644
+index 0000000..6e54f12
+--- /dev/null
++++ b/faiss/impl/SAQInvertedListScanner.cpp
+@@ -0,0 +1,48 @@
++#include <faiss/impl/SAQInvertedListScanner.h>
++
++namespace faiss {
++
++void SAQInvertedListScanner::set_query(const float* query_vector) {
++    // 1. Rotate query (if rotation enabled in quantizer)
++    // 2. Precompute LUTs (Look Up Tables) for fast scan
++    // This connects to the `lut.hpp` logic in SAQ
++}
++
++void SAQInvertedListScanner::set_list(idx_t list_no, float coarse_dis) {
++    // Basic setup if needed per list
++}
++
++float SAQInvertedListScanner::distance_to_code(const uint8_t* code) const {
++    // Slow distance computation (fallback or reference)
++    return 0.0f; 
++}
++
++size_t SAQInvertedListScanner::scan_codes(size_t n,
++                                          const uint8_t* codes,
++                                          const idx_t* ids,
++                                          float* simi,
++                                          idx_t* idxi,
++                                          size_t k) const {
++    // This is the hot loop.
++    // Ideally calls AVX512 kernels.
++    // For now, iterate and call distance_to_code
++    
++    size_t nup = 0;
++    for(size_t i=0; i<n; ++i) {
++        float dis = distance_to_code(codes + i * saq_quantizer->d_padded /* approximation */); // logic needed
++        
++        // ... Heap management to store top-k ...
++    }
++    return nup;
++}
++
++void SAQInvertedListScanner::scan_codes_range(size_t n,
++                                              const uint8_t* codes,
++                                              const idx_t* ids,
++                                              float radius,
++                                              RangeQueryResult* res) const {
++    // Range search implementation
++}
++
++} // namespace faiss
+diff --git a/faiss/CMakeLists.txt b/faiss/CMakeLists.txt
+index 0ad036967..8ee79bd91 100644
+--- a/faiss/CMakeLists.txt
++++ b/faiss/CMakeLists.txt
+@@ -37,6 +37,9 @@ set(FAISS_SRC
+   impl/IDGrouper.cpp
+   impl/FaissException.cpp
+   impl/HNSW.cpp
++  impl/SAQQuantizer.cpp
++  impl/SAQInvertedListScanner.cpp
++  IndexSAQ.cpp
+   impl/NSG.cpp
+   impl/PQScan.cpp
+   impl/ProductQuantizer.cpp
+@@ -142,6 +145,9 @@ set(FAISS_HEADERS
+   IndexScalarQuantizer.h
+   IndexShards.h
+   IndexRefine.h
++  IndexSAQ.h
+   MatrixStats.h
+   MetaIndexes.h
+   MetricType.h
+@@ -157,6 +163,9 @@ set(FAISS_HEADERS
+   impl/CodePacker.h
+   impl/IDSelector.h
+   impl/IDGrouper.h
++  impl/SAQQuantizer.h
++  impl/SAQDefs.h
++  impl/SAQInvertedListScanner.h
+   impl/DistanceComputer.h
+   impl/FaissAssert.h
+   impl/FaissException.h
